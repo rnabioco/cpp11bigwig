@@ -223,10 +223,11 @@ error:
 
 //Returns NULL and sets nOverlaps to >0 on error, otherwise nOverlaps is the number of file offsets returned
 //The output needs to be free()d if not NULL (likewise with *sizes)
-static bwOverlapBlock_t *overlapsNonLeaf(bigWigFile_t *fp, bwRTreeNode_t *node, uint32_t tid, uint32_t start, uint32_t end) {
+static bwOverlapBlock_t *overlapsNonLeaf(bigWigFile_t *fp, bwRTreeNode_t *node, uint32_t tid, uint32_t start, uint32_t end, int depth) {
     uint16_t i;
     bwOverlapBlock_t *nodeBlocks, *output = calloc(1, sizeof(bwOverlapBlock_t));
     if(!output) return NULL;
+    if(depth > 64) goto error;
 
     for(i=0; i<node->nChildren; i++) {
         if(tid < node->chrIdxStart[i]) break;
@@ -249,7 +250,7 @@ static bwOverlapBlock_t *overlapsNonLeaf(bigWigFile_t *fp, bwRTreeNode_t *node, 
         if(node->x.child[i]->isLeaf) { //leaf
             nodeBlocks = overlapsLeaf(node->x.child[i], tid, start, end);
         } else { //non-leaf
-            nodeBlocks = overlapsNonLeaf(fp, node->x.child[i], tid, start, end);
+            nodeBlocks = overlapsNonLeaf(fp, node->x.child[i], tid, start, end, depth+1);
         }
 
         //The output is processed the same regardless of leaf/non-leaf
@@ -274,7 +275,7 @@ error:
 //The output must be free()d
 bwOverlapBlock_t *walkRTreeNodes(bigWigFile_t *bw, bwRTreeNode_t *root, uint32_t tid, uint32_t start, uint32_t end) {
     if(root->isLeaf) return overlapsLeaf(root, tid, start, end);
-    return overlapsNonLeaf(bw, root, tid, start, end);
+    return overlapsNonLeaf(bw, root, tid, start, end, 0);
 }
 
 //In reality, a hash or some sort of tree structure is probably faster...
@@ -391,7 +392,7 @@ bwOverlappingIntervals_t *bwGetOverlappingIntervalsCore(bigWigFile_t *fp, bwOver
     uint64_t i;
     uint16_t j;
     int compressed = 0, rv;
-    uLongf sz = fp->hdr->bufSize, tmp;
+    uLongf sz = fp->hdr->bufSize, tmp, isz;
     void *buf = NULL, *compBuf = NULL;
     uint32_t start = 0, end , *p;
     float value;
@@ -425,10 +426,19 @@ bwOverlappingIntervals_t *bwGetOverlappingIntervalsCore(bigWigFile_t *fp, bwOver
             if(rv != Z_OK) goto error;
         } else {
             buf = compBuf;
+            tmp = o->size[i];
         }
 
-        //TODO: ensure that tmp is large enough!
+        //The block must hold its 24-byte header and every item the header claims
+        if(tmp < 24) goto error;
         bwFillDataHdr(&hdr, buf);
+        switch(hdr.type) {
+            case 1: isz = 12; break;
+            case 2: isz = 8; break;
+            case 3: isz = 4; break;
+            default: isz = 0; break; //rejected by the item loop below, as before
+        }
+        if((uint64_t) hdr.nItems * isz > (uint64_t) tmp - 24) goto error;
 
         p = ((uint32_t*) buf);
         p += 6;
@@ -436,7 +446,6 @@ bwOverlappingIntervals_t *bwGetOverlappingIntervalsCore(bigWigFile_t *fp, bwOver
 
         if(hdr.type == 3) start = hdr.start - hdr.step;
 
-        //FIXME: We should ensure that sz is large enough to hold nItems of the given type
         for(j=0; j<hdr.nItems; j++) {
             switch(hdr.type) {
             case 1:
@@ -487,7 +496,7 @@ bbOverlappingEntries_t *bbGetOverlappingEntriesCore(bigWigFile_t *fp, bwOverlapB
     uint64_t i;
     int compressed = 0, rv, slen;
     uLongf sz = fp->hdr->bufSize, tmp = 0;
-    void *buf = NULL, *bufEnd = NULL, *compBuf = NULL;
+    void *buf = NULL, *bufBase = NULL, *bufEnd = NULL, *compBuf = NULL;
     uint32_t entryTid = 0, start = 0, end;
     char *str;
     bbOverlappingEntries_t *output = calloc(1, sizeof(bbOverlappingEntries_t));
@@ -499,7 +508,7 @@ bbOverlappingEntries_t *bbGetOverlappingEntriesCore(bigWigFile_t *fp, bwOverlapB
 
     if(sz) {
         compressed = 1;
-        buf = malloc(sz);
+        bufBase = buf = malloc(sz);
     }
     sz = 0; //This is now the size of the compressed buffer
 
@@ -524,6 +533,8 @@ bbOverlappingEntries_t *bbGetOverlappingEntriesCore(bigWigFile_t *fp, bwOverlapB
 
         bufEnd = (char*)buf + tmp;
         while(buf < bufEnd) {
+            //Each entry is 12 bytes followed by a NUL-terminated string, all inside the block
+            if((char*)bufEnd - (char*)buf < 13) goto error;
             //Use memcpy to avoid misaligned uint32_t loads: records are
             //packed with a variable-length name, so entries after the first
             //are not 4-byte aligned (flagged by UBSan -fsanitize=alignment).
@@ -532,6 +543,7 @@ bbOverlappingEntries_t *bbGetOverlappingEntriesCore(bigWigFile_t *fp, bwOverlapB
             memcpy(&end,      (char *)buf + 8, sizeof(uint32_t));
             buf = (char*)buf + 12;
             str = (char*)buf;
+            if(!memchr(str, '\0', (char*)bufEnd - str)) goto error;
             slen = strlen(str) + 1;
             buf = (char*)buf + slen;
 
@@ -547,15 +559,14 @@ bbOverlappingEntries_t *bbGetOverlappingEntriesCore(bigWigFile_t *fp, bwOverlapB
         buf = (char*)bufEnd - tmp; //reset the buffer pointer
     }
 
-    if(compressed && buf) free(buf);
+    if(compressed && bufBase) free(bufBase);
     if(compBuf) free(compBuf);
     return output;
 
 error:
-//     fprintf(stderr, "[bbGetOverlappingEntriesCore] Got an error\n");
-    buf = (char*)bufEnd - tmp;
+//    fprintf(stderr, "[bbGetOverlappingEntriesCore] Got an error\n");
     if(output) bbDestroyOverlappingEntries(output);
-    if(compressed && buf) free(buf);
+    if(compressed && bufBase) free(bufBase);
     if(compBuf) free(compBuf);
     return NULL;
 }
@@ -653,6 +664,7 @@ void bwIteratorDestroy(bwOverlapIterator_t *iter) {
 bwOverlapIterator_t *bwIteratorNext(bwOverlapIterator_t *iter) {
     uint64_t n, *offset, *size;
     bwOverlapBlock_t *blocks = iter->blocks;
+    if(!blocks) goto error;
 
     if(iter->intervals) {
         bwDestroyOverlappingIntervals(iter->intervals);

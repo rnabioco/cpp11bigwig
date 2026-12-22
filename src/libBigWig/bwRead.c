@@ -5,7 +5,7 @@
 #include <string.h>
 #include <stdio.h>
 
-static uint64_t readChromBlock(bigWigFile_t *bw, chromList_t *cl, uint32_t keySize);
+static uint64_t readChromBlock(bigWigFile_t *bw, chromList_t *cl, uint32_t keySize, int depth);
 
 //Return the position in the file
 long bwTell(bigWigFile_t *fp) {
@@ -60,6 +60,7 @@ static bwZoomHdr_t *bwReadZoomHdrs(bigWigFile_t *bw) {
     uint16_t i;
     bwZoomHdr_t *zhdr = malloc(sizeof(bwZoomHdr_t));
     if(!zhdr) return NULL;
+    zhdr->idx = NULL;
     uint32_t *level = malloc(bw->hdr->nLevels * sizeof(uint64_t));
     if(!level) {
         free(zhdr);
@@ -96,8 +97,10 @@ static bwZoomHdr_t *bwReadZoomHdrs(bigWigFile_t *bw) {
     return zhdr;
 
 error:
-    for(i=0; i<bw->hdr->nLevels; i++) {
-        if(zhdr->idx[i]) bwDestroyIndex(zhdr->idx[i]);
+    if(zhdr->idx) {
+        for(i=0; i<bw->hdr->nLevels; i++) {
+            if(zhdr->idx[i]) bwDestroyIndex(zhdr->idx[i]);
+        }
     }
     free(zhdr);
     free(level);
@@ -112,8 +115,10 @@ static void bwHdrDestroy(bigWigHdr_t *hdr) {
         free(hdr->zoomHdrs->level);
         free(hdr->zoomHdrs->dataOffset);
         free(hdr->zoomHdrs->indexOffset);
-        for(i=0; i<hdr->nLevels; i++) {
-            if(hdr->zoomHdrs->idx[i]) bwDestroyIndex(hdr->zoomHdrs->idx[i]);
+        if(hdr->zoomHdrs->idx) {
+            for(i=0; i<hdr->nLevels; i++) {
+                if(hdr->zoomHdrs->idx[i]) bwDestroyIndex(hdr->zoomHdrs->idx[i]);
+            }
         }
         free(hdr->zoomHdrs->idx);
         free(hdr->zoomHdrs);
@@ -169,7 +174,7 @@ error:
 }
 
 static void destroyChromList(chromList_t *cl) {
-    uint32_t i;
+    uint64_t i;
     if(!cl) return;
     if(cl->nKeys && cl->chrom) {
         for(i=0; i<cl->nKeys; i++) {
@@ -193,6 +198,7 @@ static uint64_t readChromLeaf(bigWigFile_t *bw, chromList_t *cl, uint32_t valueS
     for(i=0; i<nVals; i++) {
         if(bwRead((void*) chrom, sizeof(char), valueSize, bw) != valueSize) goto error;
         if(bwRead((void*) &idx, sizeof(uint32_t), 1, bw) != 1) goto error;
+        if(idx >= cl->nKeys) goto error;
         if(bwRead((void*) &(cl->len[idx]), sizeof(uint32_t), 1, bw) != 1) goto error;
         cl->chrom[idx] = bwStrdup(chrom);
         if(!(cl->chrom[idx])) goto error;
@@ -206,7 +212,7 @@ error:
     return -1;
 }
 
-static uint64_t readChromNonLeaf(bigWigFile_t *bw, chromList_t *cl, uint32_t keySize) {
+static uint64_t readChromNonLeaf(bigWigFile_t *bw, chromList_t *cl, uint32_t keySize, int depth) {
     uint64_t offset , rv = 0, previous;
     uint16_t nVals, i;
 
@@ -217,15 +223,19 @@ static uint64_t readChromNonLeaf(bigWigFile_t *bw, chromList_t *cl, uint32_t key
         if(bwSetPos(bw, previous)) return -1;
         if(bwRead((void*) &offset, sizeof(uint64_t), 1, bw) != 1) return -1;
         if(bwSetPos(bw, offset)) return -1;
-        rv += readChromBlock(bw, cl, keySize);
+        uint64_t r = readChromBlock(bw, cl, keySize, depth+1);
+        if(r == (uint64_t) -1) return r;
+        rv += r;
         previous += 8 + keySize;
     }
 
     return rv;
 }
 
-static uint64_t readChromBlock(bigWigFile_t *bw, chromList_t *cl, uint32_t keySize) {
+static uint64_t readChromBlock(bigWigFile_t *bw, chromList_t *cl, uint32_t keySize, int depth) {
     uint8_t isLeaf, padding;
+
+    if(depth > 64) return -1;
 
     if(bwRead((void*) &isLeaf, sizeof(uint8_t), 1, bw) != 1) return -1;
     if(bwRead((void*) &padding, sizeof(uint8_t), 1, bw) != 1) return -1;
@@ -233,7 +243,7 @@ static uint64_t readChromBlock(bigWigFile_t *bw, chromList_t *cl, uint32_t keySi
     if(isLeaf) {
         return readChromLeaf(bw, cl, keySize);
     } else { //I've never actually observed one of these, which is good since they're pointless
-        return readChromNonLeaf(bw, cl, keySize);
+        return readChromNonLeaf(bw, cl, keySize, depth);
     }
 }
 
@@ -255,6 +265,8 @@ static chromList_t *bwReadChromList(bigWigFile_t *bw) {
     if(bwRead((void*) &valueSize, sizeof(uint32_t), 1, bw) != 1) goto error;
     if(bwRead((void*) &itemCount, sizeof(uint64_t), 1, bw) != 1) goto error;
 
+    if(itemCount > 1000000000) goto error;  // enforce a maximum number to avoid malicious files blowing up memory
+
     cl->nKeys = itemCount;
     cl->chrom = calloc(itemCount, sizeof(char*));
     cl->len = calloc(itemCount, sizeof(uint32_t));
@@ -265,7 +277,7 @@ static chromList_t *bwReadChromList(bigWigFile_t *bw) {
     if(bwRead((void*) &magic, sizeof(uint32_t), 1, bw) != 1) goto error;
 
     //Read in the blocks
-    rv = readChromBlock(bw, cl, keySize);
+    rv = readChromBlock(bw, cl, keySize, 0);
     if(rv == (uint64_t) -1) goto error;
     if(rv != itemCount) goto error;
 
