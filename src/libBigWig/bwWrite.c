@@ -544,7 +544,7 @@ int bwAddIntervalSpanSteps(bigWigFile_t *fp, const char *chrom, uint32_t start, 
         updateStats(fp, wb->span, values[i]);
         wb->l += 4;
     }
-    wb->end = wb->start + (wb->l>>2) * step;
+    wb->end = wb->start + ((wb->l-24)>>2) * step;
 
     return 0;
 }
@@ -567,7 +567,7 @@ int bwAppendIntervalSpanSteps(bigWigFile_t *fp, const float *values, uint32_t n)
         updateStats(fp, wb->span, values[i]);
         wb->l += 4;
     }
-    wb->end = wb->start + (wb->l>>2) * wb->step;
+    wb->end = wb->start + ((wb->l-24)>>2) * wb->step;
 
     return 0;
 }
@@ -917,11 +917,11 @@ uint32_t overlapsInterval(uint32_t tid0, uint32_t start0, uint32_t end0, uint32_
 
 //Returns the number of bases of the interval written
 uint32_t updateInterval(bigWigFile_t *fp, bwZoomBuffer_t *buffer, double *sum, double *sumsq, uint32_t size, uint32_t tid, uint32_t start, uint32_t end, float value) {
-    uint32_t *p2 = (uint32_t*) buffer->p;
-    float *fp2 = (float*) p2;
-    uint32_t rv = 0, offset = 0;
+    uint32_t *p2, rv = 0, offset = 0;
+    float *fp2;
     if(!buffer) return 0;
-    if(buffer->l+32 >= buffer->m) return 0;
+    p2 = (uint32_t*) buffer->p;
+    fp2 = (float*) p2;
 
     //Make sure that we don't overflow a uint32_t by adding some huge value to start
     if(start + size < start) size = ((uint32_t) -1) - start;
@@ -954,6 +954,9 @@ uint32_t updateInterval(bigWigFile_t *fp, bwZoomBuffer_t *buffer, double *sum, d
         }
     }
 
+    //Check for space only after finishing the previous entry, otherwise a full buffer's last entry is never finished
+    if(buffer->l+32 >= buffer->m) return 0;
+
     //If we move to a new interval then skip iterating over a bunch of obviously non-overlapping intervals
     if(offset && p2[8*offset+2] == 0) {
         p2[8*offset] = tid;
@@ -980,6 +983,31 @@ uint32_t updateInterval(bigWigFile_t *fp, bwZoomBuffer_t *buffer, double *sum, d
     return rv;
 }
 
+//Compress a finished zoom buffer in place so only the compressed block stays in memory. Returns 0 on success.
+static int compressZoomBuffer(bigWigFile_t *fp, bwZoomBuffer_t *zb) {
+    uLongf sz = fp->writeBuffer->compressPsz;
+    uint32_t *p = (uint32_t*) zb->p, last;
+    void *c;
+    if(!zb->m) return 0; //Already compressed
+    if(zb->l < 32) return 1;
+
+    last = (zb->l - 32)>>2;
+    zb->tid0 = p[0];
+    zb->start0 = p[1];
+    zb->tid1 = p[last];
+    zb->end1 = p[last+2];
+
+    if(compress(fp->writeBuffer->compressP, &sz, zb->p, zb->l) != Z_OK) return 2;
+    c = malloc(sz);
+    if(!c) return 3;
+    memcpy(c, fp->writeBuffer->compressP, sz);
+    free(zb->p);
+    zb->p = c;
+    zb->l = sz;
+    zb->m = 0;
+    return 0;
+}
+
 //Returns 0 on success
 int addIntervalValue(bigWigFile_t *fp, uint64_t *nEntries, double *sum, double *sumsq, bwZoomBuffer_t *buffer, uint32_t itemsPerSlot, uint32_t zoom, uint32_t tid, uint32_t start, uint32_t end, float value) {
     bwZoomBuffer_t *newBuffer = NULL;
@@ -1000,6 +1028,8 @@ int addIntervalValue(bigWigFile_t *fp, uint64_t *nEntries, double *sum, double *
             *sum = *sumsq = 0.0;
             rv = updateInterval(fp, newBuffer, sum, sumsq, zoom, tid, start, end, value);
             if(!rv) goto error;
+            //The old buffer is finished, nothing else will be added to it
+            if(compressZoomBuffer(fp, buffer)) goto error;
             buffer->next = newBuffer;
             buffer = buffer->next;
             *nEntries += 1;
@@ -1017,6 +1047,9 @@ error:
     return 2;
 }
 
+//Data blocks decompressed at a time when building zoom levels (was 100000, i.e. a whole chromosome).
+#define ZOOM_BLOCKS_PER_ITERATION 64
+
 //Get all of the intervals and add them to the appropriate zoomBuffer
 int constructZoomLevels(bigWigFile_t *fp) {
     bwOverlapIterator_t *it = NULL;
@@ -1028,7 +1061,7 @@ int constructZoomLevels(bigWigFile_t *fp) {
     if(!sum || !sumsq) goto error;
 
     for(i=0; i<fp->cl->nKeys; i++) {
-        it = bwOverlappingIntervalsIterator(fp, fp->cl->chrom[i], 0, fp->cl->len[i], 100000);
+        it = bwOverlappingIntervalsIterator(fp, fp->cl->chrom[i], 0, fp->cl->len[i], ZOOM_BLOCKS_PER_ITERATION);
         if(!it) goto error;
 	while(it->data != NULL){
 	  for(j=0;j<it->intervals->l;j++){
@@ -1040,7 +1073,18 @@ int constructZoomLevels(bigWigFile_t *fp) {
 	  it = bwIteratorNext(it);
 	}
 	bwIteratorDestroy(it);
+	it = NULL;
 
+    }
+
+    //Finish the last entry of each level, since nothing follows it to do so in updateInterval()
+    for(k=0; k<fp->hdr->nLevels; k++) {
+        bwZoomBuffer_t *zb = fp->writeBuffer->lastZoomBuffer[k];
+        if(zb->l >= 32) {
+            float *fp2 = (float*) zb->p;
+            fp2[8*(zb->l/32-1)+6] = sum[k];
+            fp2[8*(zb->l/32-1)+7] = sumsq[k];
+        }
     }
 
     //Make an index for each zoom level
@@ -1065,7 +1109,7 @@ error:
 
 int writeZoomLevels(bigWigFile_t *fp) {
     uint64_t offset1, offset2, idxSize = 0;
-    uint32_t i, j, four = 0, last, vector[6] = {0, 0, 0, 0, 0, 0}; //The last 8 bytes are left as 0;
+    uint32_t i, j, four = 0, vector[6] = {0, 0, 0, 0, 0, 0}; //The last 8 bytes are left as 0;
     uint8_t wrote, one = 0;
     uint16_t actualNLevels = 0;
     int rv;
@@ -1081,6 +1125,7 @@ int writeZoomLevels(bigWigFile_t *fp) {
             if(fp->writeBuffer->nNodes[i] == fp->writeBuffer->nNodes[i-1]) break;
         }
         actualNLevels++;
+        idxSize = 0; //This used to carry over between levels
 
         //reserve a uint32_t for the number of blocks
         fp->hdr->zoomHdrs->dataOffset[i] = bwTell(fp);
@@ -1091,15 +1136,15 @@ int writeZoomLevels(bigWigFile_t *fp) {
         fp->writeBuffer->firstIndexNode = NULL;
         fp->writeBuffer->currentIndexNode = NULL;
         while(zb) {
-            sz = fp->hdr->bufSize;
-            if(compress(wb->compressP, &sz, zb->p, zb->l) != Z_OK) return 2;
+            //Full buffers were compressed in addIntervalValue(), this handles the last one of each level
+            if(compressZoomBuffer(fp, zb)) return 2;
+            sz = zb->l;
 
             //write the data to disk
-            if(fwrite(wb->compressP, sizeof(uint8_t), sz, fp->URL->x.fp) != sz) return 3;
+            if(fwrite(zb->p, sizeof(uint8_t), sz, fp->URL->x.fp) != sz) return 3;
 
             //Add an entry into the index
-            last = (zb->l - 32)>>2;
-            if(addIndexEntry(fp, ((uint32_t*)zb->p)[0], ((uint32_t*)zb->p)[last], ((uint32_t*)zb->p)[1], ((uint32_t*)zb->p)[last+2], bwTell(fp)-sz, sz)) return 4;
+            if(addIndexEntry(fp, zb->tid0, zb->tid1, zb->start0, zb->end1, bwTell(fp)-sz, sz)) return 4;
 
             wb->nBlocks++;
             wb->l = 24;

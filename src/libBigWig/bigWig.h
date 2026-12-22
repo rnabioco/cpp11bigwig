@@ -56,7 +56,7 @@ extern "C" {
 /*!
  * The library version number
  */
-#define LIBBIGWIG_VERSION 0.4.8
+#define LIBBIGWIG_VERSION 0.4.12
 
 /*!
  * If 1, then this library was compiled with remote file support.
@@ -175,6 +175,8 @@ struct bwZoomBuffer_t { //each individual entry takes 32 bytes
     void *p;
     uint32_t l, m;
     struct bwZoomBuffer_t *next;
+    //Full buffers are compressed in place (m = 0); these keep the first/last entry coordinates for the index
+    uint32_t tid0, start0, tid1, end1;
 };
 /// @endcond
 

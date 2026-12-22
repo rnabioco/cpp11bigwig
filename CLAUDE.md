@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Package Overview
 
-cpp11bigwig is an R package providing read-only access to bigWig and bigBed genomic data files. It wraps the libBigWig C library (v0.4.8, vendored in src/libBigWig/) using cpp11 for R/C++ integration.
+cpp11bigwig is an R package providing read-only access to bigWig and bigBed genomic data files. It wraps the libBigWig C library (v0.4.12, vendored in src/libBigWig/) using cpp11 for R/C++ integration.
 
 ## Build Commands
 

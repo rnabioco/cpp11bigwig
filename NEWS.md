@@ -1,5 +1,14 @@
 # cpp11bigwig (development version)
 
+* Sync with [libBigWig v0.4.12](https://github.com/dpryan79/libBigWig/releases/tag/0.4.12)
+  (from v0.4.8). Upstream changes include bounds checking when parsing corrupt
+  or malicious bigWig/bigBed files (block sizes, R-tree depth, bigBed entry
+  strings, contig count), a fix for an uninitialized pointer and a bad `free()`
+  in the bigBed entry reader, a fix for the block end position when span/step
+  is used, and a `libBigWig` user-agent for remote requests. Local patches
+  (silenced stderr output, UBSan-safe bigBed reads, portable pointer
+  arithmetic) were carried forward.
+
 # cpp11bigwig 0.3.1
 
 * New `bigbed_info()` and `bigwig_info()` report header metadata without reading
